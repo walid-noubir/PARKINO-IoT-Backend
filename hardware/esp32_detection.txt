@@ -1,0 +1,225 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// =====================
+// HC-SR04 Wiring
+// =====================
+// GND  -> GND
+// VCC  -> 5V
+// TRIG -> GPIO5
+// ECHO -> GPIO18
+#define TRIG 15
+#define ECHO 13
+
+// ====== WiFi Hotspot Raspberry Pi ======
+const char* WIFI_SSID = "UTAP_IOT";
+const char* WIFI_PASS = "utap12345";
+
+// ====== MQTT (Raspberry Pi hotspot IP) ======
+const char* MQTT_BROKER = "10.42.0.1";
+const int   MQTT_PORT   = 1883;
+
+// ====== Slot ID ======
+#define SLOT_ID 5
+
+// ====== Anti-interference timing ======
+const uint32_t SLOT_GAP_MS = 180;
+const uint32_t TOTAL_SLOTS = 8;
+const uint32_t CYCLE_MS = SLOT_GAP_MS * TOTAL_SLOTS + 200;
+
+// ====== Threshold ======
+const float THRESH_CM = 28.0f;
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// ---------- Utils ----------
+static float median3(float a, float b, float c) {
+  if ((a <= b && b <= c) || (c <= b && b <= a)) return b;
+  if ((b <= a && a <= c) || (c <= a && a <= b)) return a;
+  return c;
+}
+
+String topicStatus() {
+  return "parking/slot" + String(SLOT_ID) + "/status";
+}
+
+String topicTelemetry() {
+  return "parking/slot" + String(SLOT_ID) + "/telemetry";
+}
+
+// ---------- WiFi ----------
+bool connectWiFi(uint32_t timeoutMs = 20000) {
+  Serial.print("Connexion WiFi à: ");
+  Serial.println(WIFI_SSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+  WiFi.persistent(false);
+  WiFi.setSleep(false);
+  delay(1000);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
+    Serial.print(".");
+    delay(500);
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("✅ WiFi connecté");
+    Serial.print("IP ESP32: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("Gateway: ");
+    Serial.println(WiFi.gatewayIP());
+    return true;
+  } else {
+    Serial.print("❌ WiFi non connecté, status = ");
+    Serial.println(WiFi.status());
+    return false;
+  }
+}
+
+// ---------- MQTT ----------
+bool connectMQTT(uint32_t timeoutMs = 15000) {
+  client.setServer(MQTT_BROKER, MQTT_PORT);
+
+  String clientId =
+    "ESP32_SLOT_" + String(SLOT_ID) + "_" + String((uint32_t)ESP.getEfuseMac(), HEX);
+
+  uint32_t t0 = millis();
+
+  while (!client.connected() && millis() - t0 < timeoutMs) {
+    Serial.print("Connexion MQTT... ");
+
+    if (client.connect(clientId.c_str())) {
+      Serial.println("✅ connecté");
+
+      String helloTopic = "parking/slot" + String(SLOT_ID) + "/hello";
+      client.publish(helloTopic.c_str(), "ESP32 Connected");
+
+      return true;
+    } else {
+      Serial.print("❌ rc=");
+      Serial.println(client.state());
+      delay(1000);
+    }
+  }
+
+  Serial.println("MQTT timeout");
+  return false;
+}
+
+// ---------- Ultrasonic ----------
+float readDistanceCmOnce() {
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(TRIG, LOW);
+
+  unsigned long duration = pulseIn(ECHO, HIGH, 30000);
+
+  if (duration == 0) return -1.0f;
+
+  return (duration * 0.0343f) / 2.0f;
+}
+
+float readDistanceCmFiltered() {
+  float d1 = readDistanceCmOnce();
+  delay(35);
+
+  float d2 = readDistanceCmOnce();
+  delay(35);
+
+  float d3 = readDistanceCmOnce();
+
+  int valid = 0;
+  if (d1 > 0) valid++;
+  if (d2 > 0) valid++;
+  if (d3 > 0) valid++;
+
+  if (valid == 0) return -1.0f;
+
+  if (d1 <= 0) d1 = 999;
+  if (d2 <= 0) d2 = 999;
+  if (d3 <= 0) d3 = 999;
+
+  return median3(d1, d2, d3);
+}
+
+// ---------- Time-slot ----------
+bool isMyTimeslot() {
+  uint32_t offset = (uint32_t)(SLOT_ID - 1) * SLOT_GAP_MS;
+  uint32_t t = millis() % CYCLE_MS;
+  return (t >= offset && t < offset + SLOT_GAP_MS);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(800);
+
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+
+  connectWiFi();
+  connectMQTT();
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+    delay(500);
+    return;
+  }
+
+  if (!client.connected()) {
+    connectMQTT();
+    delay(500);
+    return;
+  }
+
+  client.loop();
+
+  if (!isMyTimeslot()) {
+    delay(10);
+    return;
+  }
+
+  float d = readDistanceCmFiltered();
+  bool occupied = (d > 0 && d < THRESH_CM);
+
+  const char* statusStr = occupied ? "occupied" : "free";
+
+  String stTopic = topicStatus();
+  client.publish(stTopic.c_str(), statusStr, true);
+
+  char payload[160];
+
+  if (d < 0) {
+    snprintf(payload, sizeof(payload),
+             "{\"slot\":%d,\"distance_cm\":null,\"occupied\":null}",
+             SLOT_ID);
+  } else {
+    snprintf(payload, sizeof(payload),
+             "{\"slot\":%d,\"distance_cm\":%.1f,\"occupied\":%s}",
+             SLOT_ID, d, occupied ? "true" : "false");
+  }
+
+  String teleTopic = topicTelemetry();
+  client.publish(teleTopic.c_str(), payload);
+
+  Serial.print(stTopic);
+  Serial.print(" -> ");
+  Serial.println(statusStr);
+
+  Serial.print(teleTopic);
+  Serial.print(" -> ");
+  Serial.println(payload);
+
+  delay(SLOT_GAP_MS);
+}

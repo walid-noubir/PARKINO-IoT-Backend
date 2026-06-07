@@ -1,0 +1,367 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include <Keypad.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ================= WIFI =================
+const char* ssid = "walid";
+const char* password = "12345678";
+
+String serverUrl = "http://192.168.137.110:5003";
+
+// ================= LCD =================
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ================= SERVO =================
+Servo myServo;
+
+const int servoPin = 4;
+
+const int servoClosed = 0;
+const int servoOpen = 220;
+
+// ================= ULTRASONIC =================
+const int trigPin1 = 5;
+const int echoPin1 = 17;
+
+const int detectionDistance = 20;
+
+// ================= KEYPAD =================
+const byte ROWS = 4;
+const byte COLS = 4;
+
+char keys[ROWS][COLS] = {
+  {'D','#','0','*'},
+  {'C','9','8','7'},
+  {'B','6','5','4'},
+  {'A','3','2','1'}
+};
+
+byte rowPins[ROWS] = {25, 32, 33, 18};
+byte colPins[COLS] = {13, 12, 14, 27};
+
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+// ================= VARIABLES =================
+String enteredCode = "";
+
+enum State {
+  WAITING,
+  CHOOSE_MODE,
+  ENTER_CODE
+};
+
+State state = WAITING;
+
+// ================= DISTANCE =================
+long readDistance(int trig, int echo) {
+
+  digitalWrite(trig, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(trig, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(trig, LOW);
+
+  long duration = pulseIn(echo, HIGH, 30000);
+
+  if (duration == 0) return -1;
+
+  return duration * 0.034 / 2;
+}
+
+// ================= LCD =================
+void showWaiting() {
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Smart Parking");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Attente...");
+}
+
+void showChooseMode() {
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("A: Reserve");
+
+  lcd.setCursor(0, 1);
+  lcd.print("B: Sans reserv.");
+}
+
+void showEnterCode() {
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Entrez code:");
+}
+
+void showMasked() {
+
+  lcd.setCursor(0, 1);
+  lcd.print("                ");
+
+  lcd.setCursor(0, 1);
+
+  for (int i = 0; i < enteredCode.length(); i++) {
+    lcd.print("*");
+  }
+}
+
+void showKO(String msg) {
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(msg);
+
+  lcd.setCursor(0, 1);
+  lcd.print("Reessayez");
+}
+
+void resetSystem() {
+
+  enteredCode = "";
+
+  state = WAITING;
+
+  myServo.write(servoClosed);
+
+  showWaiting();
+}
+
+// ================= API =================
+bool checkCodeWithServer(String code) {
+
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  HTTPClient http;
+
+  String url = serverUrl + "/check_code?code=" + code;
+
+  http.begin(url);
+
+  int httpCode = http.GET();
+
+  if (httpCode <= 0) {
+
+    http.end();
+    return false;
+  }
+
+  String payload = http.getString();
+
+  http.end();
+
+  return payload.indexOf("\"access\":true") >= 0;
+}
+
+bool checkCapacityWithServer() {
+
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  HTTPClient http;
+
+  String url = serverUrl + "/check_capacity";
+
+  http.begin(url);
+
+  int httpCode = http.GET();
+
+  if (httpCode <= 0) {
+
+    http.end();
+    return false;
+  }
+
+  String payload = http.getString();
+
+  http.end();
+
+  return payload.indexOf("\"access\":true") >= 0;
+}
+
+// ================= SERVO =================
+void openGate() {
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Acces OK");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Ouverture...");
+
+  myServo.write(servoOpen);
+
+  delay(3000);
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Fermeture...");
+
+  myServo.write(servoClosed);
+
+  delay(2000);
+
+  resetSystem();
+}
+
+// ================= SETUP =================
+void setup() {
+
+  Serial.begin(115200);
+
+  // LCD
+  Wire.begin(21, 22);
+
+  lcd.init();
+  lcd.backlight();
+
+  // ================= SERVO =================
+  ESP32PWM::allocateTimer(0);
+
+  myServo.setPeriodHertz(50);
+
+  myServo.attach(servoPin, 1000, 2000);
+
+  delay(1000);
+
+  myServo.write(servoClosed);
+
+  delay(1000);
+
+  // ================= ULTRASONIC =================
+  pinMode(trigPin1, OUTPUT);
+  pinMode(echoPin1, INPUT);
+
+  // ================= WIFI =================
+  lcd.clear();
+  lcd.print("Connexion WiFi");
+
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+
+  lcd.clear();
+  lcd.print("WiFi OK");
+
+  delay(1500);
+
+  showWaiting();
+}
+
+// ================= LOOP =================
+void loop() {
+
+  long d1 = readDistance(trigPin1, echoPin1);
+
+  // ================= WAITING =================
+  if (state == WAITING) {
+
+    if (d1 > 0 && d1 <= detectionDistance) {
+
+      state = CHOOSE_MODE;
+
+      showChooseMode();
+
+      delay(500);
+    }
+  }
+
+  // ================= CHOOSE MODE =================
+  else if (state == CHOOSE_MODE) {
+
+    char key = keypad.getKey();
+
+    // réservation
+    if (key == 'A') {
+
+      enteredCode = "";
+
+      state = ENTER_CODE;
+
+      showEnterCode();
+    }
+
+    // sans réservation
+    else if (key == 'B') {
+
+      lcd.clear();
+      lcd.print("Verification...");
+
+      if (checkCapacityWithServer()) {
+
+        openGate();
+
+      } else {
+
+        showKO("Parking plein");
+
+        delay(2000);
+
+        resetSystem();
+      }
+    }
+  }
+
+  // ================= CODE =================
+  else if (state == ENTER_CODE) {
+
+    char key = keypad.getKey();
+
+    // ajouter chiffre
+    if (key >= '0' && key <= '9') {
+
+      if (enteredCode.length() < 4) {
+
+        enteredCode += key;
+
+        showMasked();
+      }
+    }
+
+    // effacer dernier chiffre
+    else if (key == '*') {
+
+      if (enteredCode.length() > 0) {
+
+        enteredCode.remove(enteredCode.length() - 1);
+
+        showMasked();
+      }
+    }
+
+    // validation
+    else if (key == '#') {
+
+      if (checkCodeWithServer(enteredCode)) {
+
+        openGate();
+
+      } else {
+
+        showKO("Code invalide");
+
+        delay(2000);
+
+        enteredCode = "";
+
+        showEnterCode();
+      }
+    }
+  }
+
+  delay(100);
+}

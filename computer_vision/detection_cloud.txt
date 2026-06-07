@@ -1,0 +1,241 @@
+(venv) walid@raspbw:~/parking $ cat detection_cloud.py
+from flask import Flask, Response
+import subprocess
+import numpy as np
+import cv2
+import pickle
+import os
+
+import firebase_admin
+from firebase_admin import credentials, firestore
+
+# =========================
+# INIT APP
+# =========================
+
+app = Flask(__name__)
+
+# =========================
+# CONFIG FIREBASE
+# =========================
+
+SERVICE_ACCOUNT_PATH = "/home/walid/parking/parkino-cloud-firebase-adminsdk-fbsvc-162c5ce0d0.json"
+
+PARKING_ID = "main_parking"
+FLOOR_ID = "etage_2"
+
+cred = credentials.Certificate(SERVICE_ACCOUNT_PATH)
+firebase_admin.initialize_app(cred)
+db = firestore.client()
+
+# =========================
+# CHARGER LES PLACES
+# =========================
+
+pkl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "places.pkl")
+
+with open(pkl_path, "rb") as f:
+    places = pickle.load(f)
+
+print(f"{len(places)} place(s) chargee(s)")
+
+SEUIL = 1000
+
+# Cache pour éviter spam Firebase
+slot_status_cache = {}
+
+# =========================
+# FIRESTORE
+# =========================
+
+def floor_ref():
+    return (
+        db.collection("parkings")
+        .document(PARKING_ID)
+        .collection("floors")
+        .document(FLOOR_ID)
+    )
+
+
+def slot_ref(slot_id):
+    return (
+        db.collection("parkings")
+        .document(PARKING_ID)
+        .collection("floors")
+        .document(FLOOR_ID)
+        .collection("slots")
+        .document(slot_id)
+    )
+
+
+def update_slot_status(slot_number, status):
+    slot_id = f"slot_{slot_number}"
+
+    # éviter écriture inutile
+    if slot_status_cache.get(slot_id) == status:
+        return
+
+    occupied = True if status == "occupied" else False
+
+    slot_ref(slot_id).set(
+        {
+            "slotNumber": slot_number,
+            "floor": 2,
+            "status": status,
+            "occupied": occupied,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        },
+        merge=True,
+    )
+
+    slot_status_cache[slot_id] = status
+
+    print(f"🔥 {slot_id} → {status}")
+
+    recompute_floor_summary()
+
+
+def recompute_floor_summary():
+    slots = floor_ref().collection("slots").stream()
+
+    total = 0
+    occupied_count = 0
+
+    for s in slots:
+        total += 1
+        data = s.to_dict() or {}
+
+        if data.get("status") == "occupied":
+            occupied_count += 1
+
+    available = total - occupied_count
+
+    floor_ref().set(
+        {
+            "floorNumber": 2,
+            "totalSpots": total,
+            "occupiedSpots": occupied_count,
+            "availableSpots": available,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        },
+        merge=True,
+    )
+
+    print(f"📊 Résumé étage 2 : {available}/{total} libres")
+
+
+# =========================
+# CAMERA STREAM
+# =========================
+
+process = subprocess.Popen(
+    [
+        "rpicam-vid",
+        "-t", "0",
+        "--codec", "mjpeg",
+        "--width", "640",
+        "--height", "480",
+        "-o", "-"
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    bufsize=10**8
+)
+
+
+def generate_frames():
+    buffer = b""
+
+    while True:
+        buffer += process.stdout.read(1024)
+
+        start = buffer.find(b"\xff\xd8")
+        end = buffer.find(b"\xff\xd9")
+
+        if start != -1 and end != -1:
+            jpg = buffer[start:end + 2]
+            buffer = buffer[end + 2:]
+
+            frame = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+            if frame is None:
+                continue
+
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+            libres = 0
+            occupees = 0
+
+            for i, (x, y, w, h) in enumerate(places):
+                zone = blur[y:y + h, x:x + w]
+                _, thresh = cv2.threshold(zone, 127, 255, cv2.THRESH_BINARY_INV)
+                compte = cv2.countNonZero(thresh)
+
+                slot_number = i + 1
+
+                if compte < SEUIL:
+                    status = "free"
+                    couleur = (0, 255, 0)
+                    texte = "LIBRE"
+                    libres += 1
+                else:
+                    status = "occupied"
+                    couleur = (0, 0, 255)
+                    texte = "OCCUPEE"
+                    occupees += 1
+
+                # 🔥 ENVOI FIREBASE
+                update_slot_status(slot_number, status)
+
+                # Dessin
+                cv2.rectangle(frame, (x, y), (x + w, y + h), couleur, 2)
+                cv2.putText(
+                    frame,
+                    f"P{slot_number}:{texte}",
+                    (x + 4, y + 18),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    couleur,
+                    1
+                )
+
+            cv2.putText(
+                frame,
+                f"Libres: {libres}  Occupees: {occupees}",
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 255),
+                2
+            )
+
+            _, buf = cv2.imencode(".jpg", frame)
+
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n"
+            )
+
+
+# =========================
+# ROUTE FLASK
+# =========================
+
+@app.route("/")
+def video():
+    return Response(
+        generate_frames(),
+        mimetype="multipart/x-mixed-replace; boundary=frame"
+    )
+
+
+# =========================
+# MAIN
+# =========================
+
+if __name__ == "__main__":
+    print("📡 Stream : http://<IP_RASPBERRY>:5002")
+    print("🔥 Sync Firebase active (etage_2)")
+    app.run(host="0.0.0.0", port=5002, debug=False)
+(venv) walid@raspbw:~/parking $

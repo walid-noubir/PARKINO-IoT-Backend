@@ -1,0 +1,305 @@
+(venv) walid@rap:~/parkino-bridge $ cat bridge.py
+import json
+import time
+import paho.mqtt.client as mqtt
+import firebase_admin
+from firebase_admin import credentials, firestore
+
+SERVICE_ACCOUNT_PATH = "/home/walid/parkino-bridge/parkino-cloud-firebase-adminsdk-fbsvc-b078433150.json"
+
+MQTT_BROKER = "localhost"
+MQTT_PORT = 1883
+MQTT_TOPIC = "parking/#"
+
+PARKING_ID = "main_parking"
+FLOOR_ID = "etage_1"
+FLOOR2_ID = "etage_2"
+
+# Anti-spam Firestore
+TELEMETRY_MIN_INTERVAL_SEC = 10
+DISTANCE_EPSILON_CM = 0.5
+
+cred = credentials.Certificate(SERVICE_ACCOUNT_PATH)
+firebase_admin.initialize_app(cred)
+db = firestore.client()
+
+# Cache mémoire
+slot_cache = {}
+last_telemetry_write = {}
+
+
+def floor_ref():
+    return (
+        db.collection("parkings")
+        .document(PARKING_ID)
+        .collection("floors")
+        .document(FLOOR_ID)
+    )
+
+
+def slot_ref(slot_id: str):
+    return (
+        db.collection("parkings")
+        .document(PARKING_ID)
+        .collection("floors")
+        .document(FLOOR_ID)
+        .collection("slots")
+        .document(slot_id)
+    )
+
+
+def floor2_ref():
+    return (
+        db.collection("parkings")
+        .document(PARKING_ID)
+        .collection("floors")
+        .document(FLOOR2_ID)
+    )
+
+
+def floor2_slot_ref(slot_id: str):
+    return (
+        db.collection("parkings")
+        .document(PARKING_ID)
+        .collection("floors")
+        .document(FLOOR2_ID)
+        .collection("slots")
+        .document(slot_id)
+    )
+
+
+def normalize_slot_id(mqtt_slot: str) -> str:
+    # slot1 -> slot_1
+    if mqtt_slot.startswith("slot"):
+        slot_number = mqtt_slot.replace("slot", "")
+        return f"slot_{slot_number}"
+    return mqtt_slot
+
+
+def recompute_floor_summary():
+    slots = floor_ref().collection("slots").stream()
+
+    total = 0
+    occupied_count = 0
+
+    for s in slots:
+        total += 1
+        data = s.to_dict() or {}
+        if data.get("occupied") is True:
+            occupied_count += 1
+
+    floor_ref().set(
+        {
+            "totalSpots": total,
+            "occupiedSpots": occupied_count,
+            "availableSpots": total - occupied_count,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        },
+        merge=True,
+    )
+
+    print(f"📊 Résumé étage {FLOOR_ID}: {total - occupied_count}/{total} places disponibles")
+
+
+def recompute_floor2_summary():
+    slots = floor2_ref().collection("slots").stream()
+
+    total = 0
+    occupied_count = 0
+
+    for s in slots:
+        total += 1
+        data = s.to_dict() or {}
+        if data.get("occupied") is True:
+            occupied_count += 1
+
+    floor2_ref().set(
+        {
+            "totalSpots": total,
+            "occupiedSpots": occupied_count,
+            "availableSpots": total - occupied_count,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        },
+        merge=True,
+    )
+
+    print(f"📊 Résumé étage {FLOOR2_ID}: {total - occupied_count}/{total} places disponibles")
+
+
+def should_write_telemetry(slot_id: str, distance, occupied) -> bool:
+    now = time.time()
+    cached = slot_cache.get(slot_id, {})
+    last_time = last_telemetry_write.get(slot_id, 0)
+
+    prev_distance = cached.get("distance_cm")
+    prev_occupied = cached.get("occupied")
+
+    # Si occupied change, on écrit tout de suite
+    if prev_occupied != occupied:
+        return True
+
+    # Si distance passe de null à valeur (ou inversement), écrire
+    if (prev_distance is None) != (distance is None):
+        return True
+
+    # Si deux valeurs numériques existent, n’écrire que si variation significative
+    if prev_distance is not None and distance is not None:
+        if abs(prev_distance - distance) >= DISTANCE_EPSILON_CM:
+            return True
+
+    # Sinon, respecter le délai mini
+    if now - last_time >= TELEMETRY_MIN_INTERVAL_SEC:
+        return True
+
+    return False
+
+
+def update_cache(slot_id: str, **kwargs):
+    if slot_id not in slot_cache:
+        slot_cache[slot_id] = {}
+    slot_cache[slot_id].update(kwargs)
+
+
+def on_connect(client, userdata, flags, rc):
+    print("✅ Connecté à MQTT")
+    client.subscribe(MQTT_TOPIC)
+    print("📡 Abonné à:", MQTT_TOPIC)
+
+
+def on_message(client, userdata, msg):
+    try:
+        raw_payload = msg.payload.decode().strip()
+        print("📩 Reçu brut:", msg.topic, raw_payload)
+
+        parts = msg.topic.split("/")
+
+        # -----------------------------
+        # ETAGE 2
+        # topics attendus:
+        # parking/floor2/slot1/status
+        # -----------------------------
+        if len(parts) >= 4 and parts[0] == "parking" and parts[1] == "floor2":
+            mqtt_slot = parts[2]   # ex: slot1
+            data_type = parts[3]   # ex: status
+            slot_id = normalize_slot_id(mqtt_slot)
+
+            ref = floor2_slot_ref(slot_id)
+
+            if data_type == "status":
+                new_status = raw_payload
+                new_occupied = True if raw_payload == "occupied" else False if raw_payload == "free" else None
+
+                cache_key = f"floor2_{slot_id}"
+                cached = slot_cache.get(cache_key, {})
+                old_status = cached.get("status")
+                old_occupied = cached.get("occupied")
+
+                if old_status == new_status and old_occupied == new_occupied:
+                    print(f"⏭️ Étage 2 - statut ignoré pour {slot_id}: aucun changement")
+                    return
+
+                ref.set(
+                    {
+                        "slotId": slot_id,
+                        "status": new_status,
+                        "occupied": new_occupied,
+                        "updatedAt": firestore.SERVER_TIMESTAMP,
+                    },
+                    merge=True,
+                )
+
+                update_cache(cache_key, status=new_status, occupied=new_occupied)
+
+                print(f"🔥 Étage 2 - statut mis à jour pour {slot_id}: {new_status}")
+
+                recompute_floor2_summary()
+                return
+
+            print("⚠️ Type de topic ignoré pour étage 2 :", data_type)
+            return
+
+        # -----------------------------
+        # ETAGE 1 (logique existante)
+        # topics attendus:
+        # parking/slot1/status
+        # parking/slot1/telemetry
+        # -----------------------------
+        if len(parts) < 3:
+            print("⚠️ Topic ignoré :", msg.topic)
+            return
+
+        mqtt_slot = parts[1]   # ex: slot1
+        data_type = parts[2]   # status ou telemetry
+        slot_id = normalize_slot_id(mqtt_slot)
+
+        ref = slot_ref(slot_id)
+
+        if data_type == "status":
+            new_status = raw_payload
+            new_occupied = True if raw_payload == "occupied" else False if raw_payload == "free" else None
+
+            cached = slot_cache.get(slot_id, {})
+            old_status = cached.get("status")
+            old_occupied = cached.get("occupied")
+
+            if old_status == new_status and old_occupied == new_occupied:
+                print(f"⏭️ Statut ignoré pour {slot_id}: aucun changement")
+                return
+
+            ref.set(
+                {
+                    "slotId": slot_id,
+                    "status": new_status,
+                    "occupied": new_occupied,
+                    "updatedAt": firestore.SERVER_TIMESTAMP,
+                },
+                merge=True,
+            )
+
+            update_cache(slot_id, status=new_status, occupied=new_occupied)
+
+            print(f"🔥 Statut mis à jour pour {slot_id}: {new_status}")
+
+            # Recalcul uniquement si statut changé
+            recompute_floor_summary()
+            return
+
+        if data_type == "telemetry":
+            payload = json.loads(raw_payload)
+
+            distance = payload.get("distance_cm")
+            occupied = payload.get("occupied")
+
+            if not should_write_telemetry(slot_id, distance, occupied):
+                print(f"⏭️ Télémétrie ignorée pour {slot_id}: anti-spam / variation faible")
+                return
+
+            ref.set(
+                {
+                    "slotId": slot_id,
+                    "distance_cm": distance,
+                    "occupied": occupied,
+                    "updatedAt": firestore.SERVER_TIMESTAMP,
+                },
+                merge=True,
+            )
+
+            update_cache(slot_id, distance_cm=distance, occupied=occupied)
+            last_telemetry_write[slot_id] = time.time()
+
+            print(f"🔥 Télémétrie mise à jour pour {slot_id}: distance={distance}, occupied={occupied}")
+            return
+
+        print("⚠️ Type de topic ignoré :", data_type)
+
+    except Exception as e:
+        print("❌ Erreur:", e)
+
+
+client = mqtt.Client()
+client.on_connect = on_connect
+client.on_message = on_message
+
+client.connect(MQTT_BROKER, MQTT_PORT, 60)
+client.loop_forever()
+(venv) walid@rap:~/parkino-bridge $

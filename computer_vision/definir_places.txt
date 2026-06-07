@@ -1,0 +1,146 @@
+(venv) walid@raspbw:~/parking $ cat definir_places.py
+from flask import Flask, Response, request, jsonify
+import subprocess
+import numpy as np
+import cv2
+import pickle
+import os
+
+app = Flask(__name__)
+
+def capture_frame():
+    result = subprocess.run(
+        ["rpicam-still", "--width", "640", "--height", "480",
+         "-o", "-", "-n", "--immediate"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL
+    )
+    jpg = np.frombuffer(result.stdout, dtype=np.uint8)
+    return cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+
+def get_image_jpeg():
+    frame = capture_frame()
+    if frame is None:
+        return None
+    _, buf = cv2.imencode('.jpg', frame)
+    return buf.tobytes()
+
+HTML = (
+    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    "<title>Parking</title>"
+    "<style>"
+    "body{font-family:sans-serif;background:#1a1a2e;color:#eee;margin:0;padding:20px}"
+    "h2{color:#00d4ff}"
+    "#canvas{cursor:crosshair;border:2px solid #00d4ff;display:block}"
+    ".btn{background:#00d4ff;color:#000;border:none;padding:10px 20px;"
+    "font-size:15px;border-radius:6px;cursor:pointer;margin:8px 4px}"
+    ".btn-red{background:#ff4444;color:#fff}"
+    ".btn-green{background:#44ff88;color:#000}"
+    "#status{margin-top:10px;font-size:14px;color:#aaa}"
+    "#count{font-size:18px;color:#00d4ff;font-weight:bold}"
+    "</style></head><body>"
+    "<h2>Definir les places de parking</h2>"
+    "<p>Clique et glisse pour dessiner chaque place.</p>"
+    "<canvas id='canvas' width='640' height='480'></canvas><br>"
+    "<button class='btn' onclick='annuler()'>Annuler derniere</button>"
+    "<button class='btn btn-red' onclick='reset()'>Tout effacer</button>"
+    "<button class='btn btn-green' onclick='sauvegarder()'>Sauvegarder</button>"
+    "<div id='count'>Places definies : 0</div>"
+    "<div id='status'></div>"
+    "<script>"
+    "const canvas=document.getElementById('canvas');"
+    "const ctx=canvas.getContext('2d');"
+    "const img=new Image();"
+    "img.src='/image';"
+    "img.onload=()=>{ctx.drawImage(img,0,0);dessinerTout();};"
+    "let places=[],startX,startY,drawing=false;"
+    "canvas.addEventListener('mousedown',e=>{"
+    "  const r=canvas.getBoundingClientRect();"
+    "  startX=e.clientX-r.left;startY=e.clientY-r.top;drawing=true;});"
+    "canvas.addEventListener('mousemove',e=>{"
+    "  if(!drawing)return;"
+    "  const r=canvas.getBoundingClientRect();"
+    "  const x=e.clientX-r.left,y=e.clientY-r.top;"
+    "  ctx.drawImage(img,0,0);dessinerTout();"
+    "  ctx.strokeStyle='#ffff00';ctx.lineWidth=2;"
+    "  ctx.strokeRect(startX,startY,x-startX,y-startY);});"
+    "canvas.addEventListener('mouseup',e=>{"
+    "  if(!drawing)return;drawing=false;"
+    "  const r=canvas.getBoundingClientRect();"
+    "  const x=e.clientX-r.left,y=e.clientY-r.top;"
+    "  const w=x-startX,h=y-startY;"
+    "  if(Math.abs(w)>10&&Math.abs(h)>10){"
+    "    const px=w<0?x:startX,py=h<0?y:startY;"
+    "    places.push([Math.round(px),Math.round(py),Math.round(Math.abs(w)),Math.round(Math.abs(h))]);"
+    "    document.getElementById('count').innerText='Places definies : '+places.length;}"
+    "  dessinerTout();});"
+    "function dessinerTout(){"
+    "  places.forEach((p,i)=>{"
+    "    ctx.strokeStyle='#00ff88';ctx.lineWidth=2;"
+    "    ctx.strokeRect(p[0],p[1],p[2],p[3]);"
+    "    ctx.fillStyle='rgba(0,255,136,0.15)';"
+    "    ctx.fillRect(p[0],p[1],p[2],p[3]);"
+    "    ctx.fillStyle='#00ff88';ctx.font='bold 14px sans-serif';"
+    "    ctx.fillText('P'+(i+1),p[0]+5,p[1]+16);});}"
+    "function annuler(){"
+    "  places.pop();ctx.drawImage(img,0,0);dessinerTout();"
+    "  document.getElementById('count').innerText='Places definies : '+places.length;}"
+    "function reset(){"
+    "  places=[];ctx.drawImage(img,0,0);"
+    "  document.getElementById('count').innerText='Places definies : 0';}"
+    "function sauvegarder(){"
+    "  if(places.length===0){document.getElementById('status').innerText='Aucune place !';return;}"
+    "  fetch('/sauvegarder',{method:'POST',"
+    "    headers:{'Content-Type':'application/json'},"
+    "    body:JSON.stringify({places:places})})"
+    "  .then(r=>r.json())"
+    "  .then(d=>{document.getElementById('status').style.color='#44ff88';"
+    "    document.getElementById('status').innerText=d.message;});}"
+    "</script></body></html>"
+)
+
+@app.route('/')
+def index():
+    return HTML
+
+@app.route('/image')
+def image():
+    data = get_image_jpeg()
+    if data is None:
+        return "Erreur camera", 500
+    return Response(data, mimetype='image/jpeg')
+
+@app.route('/sauvegarder', methods=['POST'])
+def sauvegarder():
+    data = request.get_json()
+    places = [tuple(p) for p in data['places']]
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'places.pkl')
+    with open(path, 'wb') as f:
+        pickle.dump(places, f)
+    frame = capture_frame()
+    if frame is not None:
+        img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'parking_vide.jpg')
+        cv2.imwrite(img_path, frame)
+    return jsonify({'message': str(len(places)) + ' place(s) sauvegardee(s) dans places.pkl'})
+
+if __name__ == '__main__':
+    print("Ouvre dans ton navigateur : http://<IP_RASPBERRY>:5001")
+    app.run(host='0.0.0.0', port=5001, debug=False)
+(venv) walid@raspbw:~/parking $
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,24 @@
+(venv) walid@raspbw:~/parking $ cat capture_reference.py
+import subprocess
+import numpy as np
+import cv2
+
+def capture_frame():
+    """Capture une seule image via rpicam-still (identique à stream.py)"""
+    result = subprocess.run(
+        ["rpicam-still", "--width", "640", "--height", "480", "-o", "-", "-n", "--immediate"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL
+    )
+    jpg = np.frombuffer(result.stdout, dtype=np.uint8)
+    frame = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+    return frame
+
+frame = capture_frame()
+
+if frame is not None:
+    cv2.imwrite("parking_vide.jpg", frame)
+    print("✅ Image de référence sauvegardée : parking_vide.jpg")
+    print(f"   Dimensions : {frame.shape[1]}x{frame.shape[0]}")
+else:
+    print("❌ Erreur : image non capturée")
